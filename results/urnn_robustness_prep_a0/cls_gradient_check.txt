@@ -1,0 +1,41 @@
+Loaded StockbridgeDynamic2DFlood train with 70 samples
+event (train): /home/c4063745/flood/02_data/CityCAT_Winchester/urnn/stockbridge_urnn_full_v01/train/flood/stockbridge/R001_stockbridge_T000_T024
+{
+  "pred_cls_dtype": "torch.int64",
+  "pred_cls_requires_grad": false,
+  "loss": 1.814199447631836,
+  "loss_cls": 14.332427978515625,
+  "loss_reg": 0.38095664978027344,
+  "cls_tensors": 8,
+  "cls_tensors_zero_or_none_grad": 8,
+  "reg_and_stem_tensors_nonzero_grad": 11,
+  "reg_and_stem_tensors": 11,
+  "upstream_function_sha256": {
+    "classify_outputs": "4803aa2b7d0db7207b8c0278a878e5614a6b734ef5ab20fec9dda120555fb938",
+    "accumulate_predictions": "8d5a21913d44b2d9fd7dcd05a536840d6461712db39fb249b153baa8a24a3208"
+  },
+  "use_checkpoint": false,
+  "steps": [
+    1,
+    2
+  ]
+}
+  head.stems.conv.weight                         256  grad None=False max|g|=4.1723103523254395
+  head.stems.ln.weight                       1616384  grad None=False max|g|=0.0023024932015687227
+  head.stems.ln.bias                         1616384  grad None=False max|g|=0.0011280699400231242
+  head.cls_convs.0.conv.weight                   256  grad None=False max|g|=0.0
+  head.cls_convs.0.ln.weight                 1616384  grad None=False max|g|=0.0
+  head.cls_convs.0.ln.bias                   1616384  grad None=False max|g|=0.0
+  head.cls_convs.1.conv.weight                   256  grad None=False max|g|=0.0
+  head.cls_convs.1.ln.weight                 1616384  grad None=False max|g|=0.0
+  head.cls_convs.1.ln.bias                   1616384  grad None=False max|g|=0.0
+  head.reg_convs.0.conv.weight                   256  grad None=False max|g|=3.442373275756836
+  head.reg_convs.0.ln.weight                 1616384  grad None=False max|g|=0.0010194731876254082
+  head.reg_convs.0.ln.bias                   1616384  grad None=False max|g|=0.0006229346035979688
+  head.reg_convs.1.conv.weight                   256  grad None=False max|g|=1.8260985612869263
+  head.reg_convs.1.ln.weight                 1616384  grad None=False max|g|=0.0012181452475488186
+  head.reg_convs.1.ln.bias                   1616384  grad None=False max|g|=0.0005009497399441898
+  head.cls_preds.conv.weight                      16  grad None=False max|g|=0.0
+  head.cls_preds.conv.bias                         1  grad None=False max|g|=0.0
+  head.reg_preds.conv.weight                      16  grad None=False max|g|=2.2423479557037354
+  head.reg_preds.conv.bias                         1  grad None=False max|g|=1.6316370964050293

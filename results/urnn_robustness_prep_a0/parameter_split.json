@@ -1,0 +1,20 @@
+{
+  "grid_layernorm": {
+    "total": 16583986,
+    "grid_tied_layernorm_affine": 16163840,
+    "cls_branch": 6466065,
+    "cls_branch_layernorm": 6465536,
+    "rest_not_grid_tied": 420146,
+    "conv_and_deconv": 417074,
+    "groupnorm_affine": 3072
+  },
+  "groupnorm": {
+    "total": 420306,
+    "grid_tied_layernorm_affine": 0,
+    "cls_branch": 593,
+    "cls_branch_layernorm": 0,
+    "rest_not_grid_tied": 420306,
+    "conv_and_deconv": 417074,
+    "groupnorm_affine": 3232
+  }
+}

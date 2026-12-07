@@ -163,9 +163,11 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    model, net_cfg, input_channels = E.build_model(device=device, use_checkpoint=not args.no_checkpoint,
-                                                   cls_thred=0.0)
     ckpt = torch.load(args.checkpoint.expanduser(), map_location=device)
+    run_flags = ckpt.get("config", {})
+    head_norm = run_flags.get("head_norm", "grid_layernorm")
+    model, net_cfg, input_channels = E.build_model(device=device, use_checkpoint=not args.no_checkpoint,
+                                                   cls_thred=0.0, head_norm=head_norm)
     model.load_state_dict(ckpt["model_state_dict"])
     model.eval()
     print(f"U-RNN epoch {ckpt.get('epoch')} valid_loss {ckpt.get('valid_loss')} | device {device} | "
@@ -269,6 +271,9 @@ def main(argv=None):
         "test_events_loaded": 0,
         "checkpoint": str(args.checkpoint), "checkpoint_sha256": sha256_file(args.checkpoint.expanduser()),
         "checkpoint_epoch": ckpt.get("epoch"), "checkpoint_valid_loss": ckpt.get("valid_loss"),
+        "checkpoint_valid_rmse_a": ckpt.get("valid_rmse_a"), "checkpoint_select_metric": ckpt.get("select_metric"),
+        "head_norm": head_norm,
+        "run_flags": run_flags,
         "git_commit": git_commit(REPO_ROOT), "urnn_code_commit": git_commit(E.U_RNN_CODE.parent),
         "format": "float32 .npy, (24, 305, 326) = (T1..T24, y, x), H in m; inactive cells 0",
         "preprocessing": {

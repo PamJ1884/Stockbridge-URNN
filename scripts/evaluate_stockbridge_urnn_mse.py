@@ -70,7 +70,11 @@ def parse_int_list(text):
     return [int(x.strip()) for x in text.split(",") if x.strip()]
 
 
-def build_model(device, use_checkpoint=True, cls_thred=0.0):
+def build_model(device, use_checkpoint=True, cls_thred=0.0, head_norm="grid_layernorm"):
+    """head_norm: grid_layernorm (published head) or groupnorm (input_height = input_width = None
+    for the head, the upstream GroupNorm fallback; train_stockbridge_urnn_mse.py --head-norm)."""
+    if head_norm not in ("grid_layernorm", "groupnorm"):
+        raise ValueError(f"head_norm {head_norm!r}")
     net_cfg = load_net_config()
     input_channels = get_input_channels(net_cfg, HISTORICAL_NUMS)
 
@@ -88,8 +92,8 @@ def build_model(device, use_checkpoint=True, cls_thred=0.0):
         decoder_params=params[1],
         cls_thred=cls_thred,
         use_checkpoint=use_checkpoint,
-        input_height=PAD_H,
-        input_width=PAD_W,
+        input_height=PAD_H if head_norm == "grid_layernorm" else None,
+        input_width=PAD_W if head_norm == "grid_layernorm" else None,
     ).to(device)
 
     return model, net_cfg, input_channels
@@ -411,13 +415,16 @@ def main():
         num_workers=0,
     )
 
+    checkpoint = torch.load(args.checkpoint.expanduser(), map_location=device)
+    head_norm = checkpoint.get("config", {}).get("head_norm", "grid_layernorm")
+
     model, net_cfg, input_channels = build_model(
         device=device,
         use_checkpoint=use_checkpoint,
         cls_thred=0.0,
+        head_norm=head_norm,
     )
 
-    checkpoint = torch.load(args.checkpoint.expanduser(), map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
 
