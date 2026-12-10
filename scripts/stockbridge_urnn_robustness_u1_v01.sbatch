@@ -13,7 +13,7 @@
 
 # Stockbridge U-RNN robustness run U1 (branch urnn-robustness), seed 1884, 210 train / 45 valid,
 # data urnn/stockbridge_urnn_phase2plus3_300_v01, HISTORICAL_NUMS 3, normalisers 5000 / 60 / 250, cls_thred 0.0.
-# U1 = original U-RNN recipe: upstream WMSE (x20 wet), lr 1e-2 warm-up 10 + cosine to 1e-4 (T_max = max epochs), grad clip 1.0, SWP seq-num 8 (3 windows, states carried).
+# U1 = original U-RNN recipe: upstream WMSE (x20 wet, wet = h > 0, empty-wet windows -> dry MSE), lr 1e-2 warm-up 10 + cosine to 1e-4 (T_max = max epochs), grad clip 1.0, SWP seq-num 8 (3 windows, states carried).
 # Common stopping rule (proposed 5 Dec, pending Manuel): best checkpoint and early stopping on the mean
 # valid RMSE_A (metrics.py), patience 30, min-delta-rel $MIN_DELTA_REL (TO CONFIRM, proposal 0.005), max 300
 # epochs; the 45 D2b train events are scored every 10 epochs.
@@ -23,10 +23,10 @@
 #   sbatch scripts/stockbridge_urnn_robustness_u1_v01.sbatch
 
 set -euo pipefail
-# TO CONFIRM after A0d: wet threshold (mm) of the WMSE, and how windows without a wet cell are handled
-# (R202 and R214 are dry over T1-T8 at h > 0: upstream WMSELoss is NaN there and the run stops with a
-# clear error). Required on purpose:   WET_THRESHOLD_MM=<mm> sbatch scripts/...u1_v01.sbatch
-: "${WET_THRESHOLD_MM:?set WET_THRESHOLD_MM (TO CONFIRM after A0d; 0 = upstream target > 0)}"
+# Decided 10 Dec: wet threshold 0 mm (upstream target > 0; whole-raster dry:wet 82:18 at h > 0, as
+# upstream's ~80:20 calibration). Windows without wet cells (R202 and R214 over T1-T8) use the dry-cell
+# MSE only (--empty-wet-policy zero); their number is logged per epoch.
+WET_THRESHOLD_MM=0
 
 PYTHON="${PYTHON:-apptainer exec --nv $HOME/ResearchPam_HPC/containers/stockbridge_urnn_pytorch_2.1.2_cu121_v01.sif python}"
 REPO_DIR="${REPO_DIR:-$HOME/flood/01_repositories/Stockbridge-URNN}"
@@ -35,7 +35,7 @@ DATA_ROOT="$HOME/flood/02_data/CityCAT_Winchester/urnn/stockbridge_urnn_phase2pl
 PT_MANIFEST="$HOME/flood/02_data/CityCAT_Winchester/pt/stockbridge_phase2plus3_300_v01/stockbridge_phase2plus3_300_manifest.csv"
 OUTPUT_DIR="$HOME/flood/03_outputs/Stockbridge-URNN/comet/robustness_u1_v01"
 MIN_DELTA_REL="${MIN_DELTA_REL:-0.005}"   # TO CONFIRM
-FLAGS=(--loss wmse --wet-threshold-mm "$WET_THRESHOLD_MM" --lr 1e-2 --lr-schedule warmup_cosine --warmup-epochs 10 --lr-min 1e-4 --grad-clip 1.0 --seq-num 8 --head-norm grid_layernorm)
+FLAGS=(--loss wmse --wet-threshold-mm "$WET_THRESHOLD_MM" --empty-wet-policy zero --lr 1e-2 --lr-schedule warmup_cosine --warmup-epochs 10 --lr-min 1e-4 --grad-clip 1.0 --seq-num 8 --head-norm grid_layernorm)
 
 cd "$REPO_DIR"
 read -ra PY <<< "$PYTHON"

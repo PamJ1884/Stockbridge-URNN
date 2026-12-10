@@ -15,7 +15,7 @@
 # 10 train events (dataset order, --no-shuffle), 2 valid events, 2 epochs, valid RMSE_A every epoch
 # and the 45-event D2b train subset at epoch 2 (to time it). Prints seconds per epoch, the share
 # spent on valid RMSE_A and on the subset, peak GPU memory, and a projection to 210 train / 45 valid.
-# --no-shuffle keeps R202/R214 (dry T1-T8: upstream WMSE NaN in U1's first window) out of the probe.
+# --no-shuffle: the same 10 train events for the three recipes.
 # Results to /nobackup (not 03_outputs). Launch from the repository root (branch urnn-robustness):
 #   sbatch scripts/run_urnn_robustness_probe.sbatch
 
@@ -60,7 +60,7 @@ COMMON=(--data-root "$DATA_ROOT" --seed 1884 --max-epochs 2 --max-train-events 1
         --flood-max-mm 5000 --rain-max 60 --cumsum-rain-max 250
         --select-metric rmse_a --patience 30 --min-delta-rel 0.005 --pt-manifest "$PT_MANIFEST"
         --train-subset-every 2)
-U1_FLAGS=(--loss wmse --lr 1e-2 --lr-schedule warmup_cosine --warmup-epochs 10 --lr-min 1e-4 --grad-clip 1.0 --seq-num 8)
+U1_FLAGS=(--loss wmse --wet-threshold-mm 0 --empty-wet-policy zero --lr 1e-2 --lr-schedule warmup_cosine --warmup-epochs 10 --lr-min 1e-4 --grad-clip 1.0 --seq-num 8)
 
 for RUN in u0 u1 u2; do
     case $RUN in

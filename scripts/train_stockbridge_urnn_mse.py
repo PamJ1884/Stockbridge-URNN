@@ -32,6 +32,9 @@ Original U-RNN recipe (U1)
   --loss {mse, wmse}: wmse = upstream WMSELoss (20 x MSE on wet cells + MSE on
       dry cells, each a mean over its cells); --wet-threshold-mm (0 = upstream
       target > 0).
+  --empty-wet-policy {error, zero}: a window without wet cells makes upstream
+      WMSELoss NaN; error (default) stops, zero uses the dry-cell MSE only
+      (wet term 0). The windows that used it are counted per epoch.
   --lr-schedule {constant, warmup_cosine}: upstream main.WarmUpCosineAnneal
       (LambdaLR stepped once per epoch, T_max = --max-epochs, --warmup-epochs,
       --lr-min). As upstream, the multiplier is 0 in the first epoch.
@@ -175,21 +178,44 @@ def unpack_event_path(batch_event):
     return str(batch_event)
 
 
-def make_loss_fn(loss_name, wet_threshold_mm=0.0, flood_max_mm=5000.0):
+class WMSEWithPolicy:
+    """Upstream WMSELoss with a policy for windows without wet cells.
+
+    error: the upstream loss unchanged (NaN on an empty wet set; the training stops).
+    zero:  on an empty wet set the wet term is 0 and the loss is the dry-cell MSE,
+           i.e. upstream's own dry term (its cal_mask split, F.mse_loss on the dry cells).
+    Windows with wet cells always get the upstream loss itself. `empty_wet` counts the
+    windows that used the zero rule since the last reset.
+    """
+
+    def __init__(self, wet_threshold_norm, policy):
+        from stockbridge_urnn.upstream import make_wmse
+
+        if policy not in ("error", "zero"):
+            raise ValueError(f"empty-wet policy {policy!r}")
+        self.wmse = make_wmse(wet_threshold_norm)
+        self.policy = policy
+        self.empty_wet = 0
+
+    def __call__(self, pred, target):
+        if self.policy == "zero":
+            wet_in, _, dry_in, dry_t = self.wmse.cal_mask(pred, target)
+            if wet_in.numel() == 0:
+                self.empty_wet += 1
+                return F.mse_loss(dry_in, dry_t, reduction=self.wmse.reduction)
+        return self.wmse(pred, target)[0]
+
+
+def make_loss_fn(loss_name, wet_threshold_mm=0.0, flood_max_mm=5000.0, empty_wet_policy="error"):
     """Returns loss(pred_norm, target_norm) -> scalar tensor."""
     if loss_name == "mse":
         if wet_threshold_mm:
             raise ValueError("--wet-threshold-mm only applies to --loss wmse")
+        if empty_wet_policy != "error":
+            raise ValueError("--empty-wet-policy only applies to --loss wmse")
         return F.mse_loss
     if loss_name == "wmse":
-        from stockbridge_urnn.upstream import make_wmse
-
-        wmse = make_wmse(wet_threshold_mm / flood_max_mm)
-
-        def loss_fn(pred, target):
-            return wmse(pred, target)[0]
-
-        return loss_fn
+        return WMSEWithPolicy(wet_threshold_mm / flood_max_mm, empty_wet_policy)
     raise ValueError(f"loss {loss_name!r}")
 
 
@@ -447,6 +473,9 @@ def build_parser():
     # original recipe (U1)
     parser.add_argument("--loss", choices=["mse", "wmse"], default="mse")
     parser.add_argument("--wet-threshold-mm", type=float, default=0.0)
+    parser.add_argument("--empty-wet-policy", choices=["error", "zero"], default="error",
+                        help="wmse windows without wet cells: error (upstream NaN, stop) or zero "
+                             "(wet term 0, loss = dry-cell MSE)")
     parser.add_argument("--lr-schedule", choices=["constant", "warmup_cosine"], default="constant")
     parser.add_argument("--warmup-epochs", type=int, default=10)
     parser.add_argument("--lr-min", type=float, default=1e-4)
@@ -533,7 +562,10 @@ def main(argv=None):
         funcs, upstream_sha = extract_main_functions(["WarmUpCosineAnneal"])
         scheduler = funcs["WarmUpCosineAnneal"](optimizer, args.warmup_epochs, args.max_epochs, args.lr, args.lr_min)
 
-    loss_fn = make_loss_fn(args.loss, args.wet_threshold_mm, args.flood_max_mm)
+    try:
+        loss_fn = make_loss_fn(args.loss, args.wet_threshold_mm, args.flood_max_mm, args.empty_wet_policy)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # PT obs for RMSE_A (valid every epoch; D2b train subset every N epochs)
     scorer, valid_ids_used, subset_ids, subset_loader = None, [], [], None
@@ -606,6 +638,7 @@ def main(argv=None):
         "allow_partial_train_subset": args.allow_partial_train_subset,
         "loss_name": args.loss,
         "wet_threshold_mm": args.wet_threshold_mm,
+        "empty_wet_policy": args.empty_wet_policy,
         "lr_schedule": args.lr_schedule,
         "warmup_epochs": args.warmup_epochs,
         "lr_min": args.lr_min,
@@ -684,6 +717,7 @@ def main(argv=None):
         "lr", "valid_rmse_a", "valid_rmse_a_pooled", "valid_csi_0p05", "train_subset_loss",
         "train_subset_rmse_a", "train_subset_events", "select_metric", "best_metric",
         "epochs_since_improvement", "optimizer_steps", "valid_time_s", "train_subset_time_s", "stop",
+        "empty_wet_windows_train", "empty_wet_windows_valid",
     ]
 
     stop_reason = None
@@ -703,6 +737,8 @@ def main(argv=None):
 
             model.train()
 
+            if hasattr(loss_fn, "empty_wet"):
+                loss_fn.empty_wet = 0
             train_loss_sum = 0.0
             train_count = 0
             grad_norm_sum = 0.0
@@ -767,10 +803,14 @@ def main(argv=None):
             train_loss = train_loss_sum / max(train_count, 1)
             mean_grad = grad_norm_sum / max(n_steps, 1)
 
+            empty_wet_train = getattr(loss_fn, "empty_wet", 0)
+            if hasattr(loss_fn, "empty_wet"):
+                loss_fn.empty_wet = 0
             t_valid = time.perf_counter()
             val = evaluate_events(model=model, net_cfg=net_cfg, loader=valid_loader, max_events=args.max_valid_events,
                                   steps=steps, device=device, args=args, loss_fn=loss_fn, scorer=scorer)
             valid_time = time.perf_counter() - t_valid
+            empty_wet_valid = getattr(loss_fn, "empty_wet", 0)
             valid_loss = val["loss"]
             valid_count = val["events"]
             valid_pred_min, valid_pred_max = val["pred_min"], val["pred_max"]
@@ -856,6 +896,8 @@ def main(argv=None):
                 "best_metric": es["best_metric"],
                 "epochs_since_improvement": es["since_improvement"],
                 "optimizer_steps": n_steps,
+                "empty_wet_windows_train": empty_wet_train,
+                "empty_wet_windows_valid": empty_wet_valid,
                 "valid_time_s": valid_time,
                 "train_subset_time_s": sub_time,
                 "stop": stop_reason or "",
@@ -896,6 +938,7 @@ def main(argv=None):
                 f"train_events={train_count} "
                 f"valid_events={valid_count} "
                 f"grad_norm={mean_grad:.6f} "
+                f"empty_wet_windows={empty_wet_train}/{empty_wet_valid} "
                 f"time={epoch_time:.2f}s "
                 f"(valid {valid_time:.1f}s) "
                 f"train_pred=[{train_pred_min:.5f},{train_pred_max:.5f}] "

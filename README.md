@@ -53,6 +53,7 @@ old checkpoints load and evaluate unchanged.
 | `--train-subset-every N` | 0 (off) | loss and RMSE_A on the 45 D2b train events (numpy `default_rng(0)` draw of the 210 train ids, as `dno_diagnostics_v01`) with the end-of-epoch weights in eval mode |
 | `--resume` | off | continue from `checkpoint_last.pt` (model, optimizer, scheduler, RNG, loader generator, early-stopping counters); refused if the stored config differs; starts from scratch when there is no `checkpoint_last.pt` |
 | `--loss {mse, wmse}`, `--wet-threshold-mm` | `mse`, 0 | `wmse` = upstream `WMSELoss`: 20 x MSE over the wet cells + MSE over the dry cells (each a mean over its cells), wet = target > threshold (0 = upstream `target > 0`) |
+| `--empty-wet-policy {error, zero}` | `error` | a WMSE window without wet cells: `error` = upstream NaN, the run stops naming the event and window; `zero` = wet term 0, loss = dry-cell MSE (upstream's own dry term). Windows that used it are counted per epoch (`empty_wet_windows_train/valid` in `metrics.csv`) |
 | `--lr-schedule {constant, warmup_cosine}`, `--warmup-epochs`, `--lr-min` | `constant`, 10, 1e-4 | upstream `WarmUpCosineAnneal` stepped once per epoch, `T_max = --max-epochs` |
 | `--grad-clip` | 0 (off) | `clip_grad_norm_` before each optimizer step |
 | `--seq-num` | all steps (24) | SWP windows inside the 24 steps; hidden states detached and carried between windows, one optimizer step per window (upstream `process_window` with `prewarming: false`, windows in time order) |
@@ -71,14 +72,20 @@ Notes:
   a run before the learning rate reaches `--lr-min`. As upstream, the multiplier is 0
   in the first epoch (LR 0), peaks in epoch `warmup + 1`, and the floor is reached
   only after `T_max`.
-- **Empty wet or dry set.** Upstream `WMSELoss` is NaN when a window has no wet (or no
-  dry) cell. With `--seq-num 8`, R202 and R214 (train) are dry over T1–T8 at h > 0.
-  The script stops with an error naming the event and window. The handling is to be
-  decided before the U1 run.
-- **Windows.** Upstream samples a random window start and shuffles the windows
-  (`wind_random: true`) even when it carries the states between them. Here the 24
-  steps are cut into consecutive windows in time order, so the carried state is the
-  real state at the start of each window.
+- **Empty wet set (decided 10 Dec).** Upstream `WMSELoss` is NaN when a window has no
+  wet cell. With `--seq-num 8`, R202 and R214 (train) are dry over T1–T8 at h > 0.
+  U1 uses `--empty-wet-policy zero`: in those windows the wet term is 0 and the loss is
+  the dry-cell MSE. A window without dry cells does not occur on Stockbridge (the
+  inactive cells are always 0) and still stops the run.
+- **Wet threshold (decided 10 Dec).** U1 keeps upstream's `target > 0` (0 mm). On the
+  whole 305x326 raster, which is what the loss sees, the train dry:wet split at h > 0 is
+  82:18, as in upstream's ~80:20 calibration (55 % of the active cells are wet).
+- **Deviation from upstream: windows in time order.** Upstream samples a random window
+  start and shuffles the windows (`wind_random: true`) while carrying the hidden states
+  between them (`prewarming: false`), so a later window's final state can become the
+  initial state of an earlier window. Here the 24 steps are cut into consecutive windows
+  taken in time order, so the carried state is the model's own state at the start of
+  each window. The first warm-up epoch keeps LR = 0, as upstream.
 - **U2 is not the published model** ("U-RNN-GN"). Its parameters do not depend on the
   grid. The ConvGRU cells still take the grid when they are built (the deepest
   decoder stage makes its zero input with it), so another grid means a new

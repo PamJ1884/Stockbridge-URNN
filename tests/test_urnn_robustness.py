@@ -3,6 +3,7 @@
 
     python tests/test_urnn_robustness.py wmse scheduler d2b u2
 
+empty_wet  --empty-wet-policy zero: dry window -> finite loss = dry-cell MSE
 wmse       upstream WMSELoss (and the wet-threshold subclass) == explicit float64 formula
 scheduler  the extracted upstream WarmUpCosineAnneal: LR per epoch for U1 (lr 1e-2, 10 warm-up, min 1e-4)
 d2b        train-subset ids == phd-workflows dno_diagnostics_v01/d2_train_subset_ids.csv
@@ -42,6 +43,30 @@ def test_wmse():
     assert type(make_wmse(0.0)).__name__ == "WMSELoss"  # threshold 0 = the upstream class itself
     # an all-dry window makes the upstream loss NaN (mean over no wet cell)
     out["all_dry_window_loss"] = float(make_wmse(0.0)(pred, torch.zeros_like(target))[0])
+    return out
+
+
+def test_empty_wet():
+    """--empty-wet-policy zero: a fully dry window gives a finite loss equal to the dry-cell MSE;
+    a window with wet cells gives the upstream loss unchanged; error keeps the upstream NaN."""
+    T_ = T
+    g = torch.Generator().manual_seed(1)
+    pred = torch.randn(1, 8, 37, 41, generator=g, dtype=torch.float64) * 0.1
+    dry = torch.zeros_like(pred)
+    zero = T_.make_loss_fn("wmse", 0.0, 5000.0, "zero")
+    loss_dry = zero(pred, dry)
+    explicit = (pred ** 2).mean()  # every cell dry: MSE over all cells against 0
+    target = torch.rand(1, 8, 37, 41, generator=g, dtype=torch.float64)
+    target[target < 0.3] = 0.0
+    up = make_wmse(0.0)(pred, target)[0]
+    loss_wet = zero(pred, target)
+    err = T_.make_loss_fn("wmse", 0.0, 5000.0, "error")(pred, dry)
+    out = {"dry_window_loss": float(loss_dry), "dry_cell_mse_explicit": float(explicit),
+           "abs_diff": float((loss_dry - explicit).abs()), "finite": bool(torch.isfinite(loss_dry)),
+           "empty_wet_count": zero.empty_wet, "wet_window_equals_upstream": bool(torch.equal(loss_wet, up)),
+           "policy_error_dry_window": float(err)}
+    assert out["finite"] and out["abs_diff"] <= 1e-15 and zero.empty_wet == 1
+    assert out["wet_window_equals_upstream"] and torch.isnan(err)
     return out
 
 
@@ -104,7 +129,7 @@ def test_u2():
 
 
 if __name__ == "__main__":
-    names = sys.argv[1:] or ["wmse", "scheduler", "d2b", "u2"]
+    names = sys.argv[1:] or ["wmse", "empty_wet", "scheduler", "d2b", "u2"]
     results = {n: globals()[f"test_{n}"]() for n in names}
     print(json.dumps(results, indent=2, default=str))
     print("ALL PASSED:", ", ".join(names))
