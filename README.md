@@ -57,7 +57,20 @@ old checkpoints load and evaluate unchanged.
 | `--lr-schedule {constant, warmup_cosine}`, `--warmup-epochs`, `--lr-min` | `constant`, 10, 1e-4 | upstream `WarmUpCosineAnneal` stepped once per epoch, `T_max = --max-epochs` |
 | `--grad-clip` | 0 (off) | `clip_grad_norm_` before each optimizer step |
 | `--seq-num` | all steps (24) | SWP windows inside the 24 steps; hidden states detached and carried between windows, one optimizer step per window (upstream `process_window` with `prewarming: false`, windows in time order) |
+| `--patience-after-schedule` | off | robustness rule for finite LR schedules: patience counts only once the LR schedule has ended (`constant`: from epoch 1; `warmup_cosine`, length `--max-epochs`: never, so the run goes to the cap). The best checkpoint is still the lowest value over all epochs |
 | `--head-norm {grid_layernorm, groupnorm}` | `grid_layernorm` | `groupnorm` = head built with `input_height = input_width = None` (upstream GroupNorm fallback): 420,306 parameters instead of 16,583,986, no per-cell parameter |
+
+`final.json` (robustness study, written when a run ends by patience or cap; its presence
+means "done" for `scripts/run_robustness_urnn.sbatch`): best epoch, best valid RMSE_A and
+the CSI 0.05 / CSI 0.30 / POD 0.05 / FAR 0.05 of that epoch, stop reason (`patience`,
+`cap`), epochs run, wall time and GPU hours summed over the resumed segments, peak GPU
+memory, git commits, every flag. `metrics.csv` also logs `valid_csi_0p3`,
+`valid_pod_0p05`, `valid_far_0p05` (macro means of metrics.py event values).
+
+Robustness study job: `scripts/run_robustness_urnn.sbatch <design CSV>` (phd-workflows
+`robustness/design.py`; one row per array task; skips runs with `final.json`, resumes runs
+with `checkpoint_last.pt`; `DRY_RUN=1 TASK_ID=<i>` prints the decision and the command).
+Tests: `tests/run_robustness_infra_tests.sbatch` (Comet).
 
 Notes:
 
@@ -68,10 +81,14 @@ Notes:
   gradient (checked: 8/8 tensors). Dropping the term therefore reproduces the
   published training. `cls_thred` stays 0.0 in every run, so the untrained branch
   never masks depth.
-- **Cosine and early stopping.** `T_max` is the epoch cap (300). Early stopping can end
-  a run before the learning rate reaches `--lr-min`. As upstream, the multiplier is 0
-  in the first epoch (LR 0), peaks in epoch `warmup + 1`, and the floor is reached
-  only after `T_max`.
+- **Cosine and early stopping (rule of 15 Dec 2026).** `T_max` is the epoch cap (300). As
+  upstream, the multiplier is 0 in the first epoch (LR 0), peaks in epoch `warmup + 1`
+  and the floor is reached only after `T_max`. LR used in each epoch (U1: lr 1e-2,
+  warm-up 10, floor 1e-4, from the upstream function itself): epoch 100 7.87e-3,
+  epoch 200 2.78e-3, epoch 300 1.003e-4. Patience alone could stop U1 long before the
+  floor, so the robustness runs pass `--patience-after-schedule`: for U1 patience never
+  counts and the run goes to the 300 cap (stop reason `cap`); U0 / U2 (constant LR) keep
+  patience 30 from epoch 1.
 - **Empty wet set (decided 10 Dec).** Upstream `WMSELoss` is NaN when a window has no
   wet cell. With `--seq-num 8`, R202 and R214 (train) are dry over T1–T8 at h > 0.
   U1 uses `--empty-wet-policy zero`: in those windows the wet term is 0 and the loss is

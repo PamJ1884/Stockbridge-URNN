@@ -92,6 +92,8 @@ PAD_H, PAD_W = 308, 328
 DURATION = 25
 HISTORICAL_NUMS = 3
 TRAIN_SUBSET_SIZE = 45
+# metrics.evaluate_event keys also logged per epoch (robustness study; column names in metrics.csv)
+EXTRA_SCORE_KEYS = {"csi_0.3": "csi_0p3", "pod_0.05": "pod_0p05", "far_0.05": "far_0p05"}
 DEFAULT_PT_MANIFEST = (Path.home() / "flood/02_data/CityCAT_Winchester/pt/stockbridge_phase2plus3_300_v01/"
                        "stockbridge_phase2plus3_300_manifest.csv")
 # config keys that may differ between a run and its --resume continuation
@@ -369,6 +371,7 @@ def evaluate_events(*, model, net_cfg, loader, max_events, steps, device, args, 
     loss_sum, count = 0.0, 0
     pmin, pmax, tmin, tmax = math.inf, -math.inf, math.inf, -math.inf
     ev_rmse, ev_csi, pooled, ids = [], [], [], []
+    ev_extra = {k: [] for k in EXTRA_SCORE_KEYS}
     with torch.no_grad():
         for batch in loader:
             if max_events and count >= max_events:
@@ -390,15 +393,21 @@ def evaluate_events(*, model, net_cfg, loader, max_events, steps, device, args, 
                 ev, po = scorer.event_scores(eid, pred_m.reshape(24, ORIG_H, ORIG_W))
                 ev_rmse.append(ev["rmse_A"])
                 ev_csi.append(ev["csi_0.05"])
+                for k in EXTRA_SCORE_KEYS:
+                    ev_extra[k].append(ev[k])
                 pooled.append(po)
     out = {"loss": loss_sum / max(count, 1), "events": count, "ids": ids,
            "pred_min": pmin, "pred_max": pmax, "target_min": tmin, "target_max": tmax,
-           "rmse_a": float("nan"), "rmse_a_pooled": float("nan"), "csi_0p05": float("nan")}
+           "rmse_a": float("nan"), "rmse_a_pooled": float("nan"), "csi_0p05": float("nan"),
+           **{EXTRA_SCORE_KEYS[k]: float("nan") for k in EXTRA_SCORE_KEYS}}
     if scorer is not None and count:
         out["rmse_a"] = float(np.mean(ev_rmse))
         out["csi_0p05"] = float(np.nanmean(ev_csi))
         out["rmse_a_pooled"] = scorer.pooled(pooled)["rmse_A"]
         out["per_event_rmse_a"] = dict(zip(ids, ev_rmse))
+        for k, name in EXTRA_SCORE_KEYS.items():  # macro means over events with a defined value
+            v = np.asarray(ev_extra[k], dtype=np.float64)
+            out[name] = float(np.nanmean(v)) if np.isfinite(v).any() else float("nan")
     return out
 
 
@@ -425,6 +434,42 @@ def set_rng_state(st):
     torch.set_rng_state(st["torch_cpu"].cpu())  # map_location may have moved the saved states
     if "torch_cuda" in st and torch.cuda.is_available():
         torch.cuda.set_rng_state_all([s.cpu() for s in st["torch_cuda"]])
+
+
+def _clean(v):
+    if isinstance(v, dict):
+        return {str(k): _clean(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_clean(x) for x in v]
+    if isinstance(v, Path):
+        return str(v)
+    if isinstance(v, (float, np.floating)):
+        return float(v) if math.isfinite(v) else None
+    if isinstance(v, np.integer):
+        return int(v)
+    return v
+
+
+def write_final_json(path, config, es, stop_reason, epoch, segments, device):
+    """final.json (robustness study; its presence means 'done'), same fields as RainMSGNN / DNO-local."""
+    wall = sum(s["wall_seconds"] for s in segments)
+    peaks = [s["gpu_peak_allocated_mb"] for s in segments if s.get("gpu_peak_allocated_mb") is not None]
+    best = es.get("best_scores")
+    payload = {
+        "model": "URNN", "output_dir": config["output_dir"], "select_metric": config["select_metric"],
+        "best_epoch": es["best_epoch"],
+        "best_valid_rmse_a": None if best is None else best["rmse_A"],
+        "best_valid_scores": best, "best_metric": es["best_metric"], "best_valid_loss": es["best_valid_loss"],
+        "stop_reason": {"patience": "patience", "max_epochs": "cap"}[stop_reason], "epochs_run": epoch,
+        "max_epochs": config["max_epochs"], "patience": config["patience"], "min_delta_rel": config["min_delta_rel"],
+        "wall_seconds": wall, "gpu_hours": wall / 3600.0 if device.type == "cuda" else 0.0,
+        "peak_gpu_mem_mb": max(peaks) if peaks else None, "segments": segments,
+        "git_commit": get_git_commit(), "git_commits": sorted({s["commit"] for s in segments if s.get("commit")}),
+        "valid_event_ids": config["valid_event_ids"], "test_split_used": False, "flags": config,
+    }
+    tmp = Path(path).with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(_clean(payload), indent=2, allow_nan=False))
+    tmp.replace(path)
 
 
 def config_differences(stored, new):
@@ -468,6 +513,10 @@ def build_parser():
     parser.add_argument("--allow-partial-train-subset", action="store_true",
                         help="tests only: keep the D2b ids present in the U-RNN train list")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--patience-after-schedule", action="store_true",
+                        help="robustness rule for finite schedules: patience counts only once the lr schedule has "
+                             "ended (constant: from epoch 1; warmup_cosine, length --max-epochs: never, so the run "
+                             "goes to the cap); the best checkpoint is still the best epoch seen")
     parser.add_argument("--interrupt-after-epoch", type=int, default=0,
                         help="tests only: leave after this epoch as a time-out would (resumable)")
     # original recipe (U1)
@@ -488,6 +537,7 @@ def build_parser():
 
 
 def main(argv=None):
+    t_script0 = time.perf_counter()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -653,10 +703,12 @@ def main(argv=None):
         "valid_event_ids": valid_ids_used or valid_names,
         "resume": args.resume,
         "interrupt_after_epoch": args.interrupt_after_epoch,
+        "patience_after_schedule": args.patience_after_schedule,
     }
 
     # ---- resume -------------------------------------------------------------------------------
     start_epoch = 1
+    segments = []  # one entry per process (start, each resume): wall time, GPU peak, commit
     es = {"best_metric": math.inf, "best_epoch": None, "best_valid_loss": math.inf,
           "patience_ref": math.inf, "since_improvement": 0}
     last_path = args.output_dir / "checkpoint_last.pt"
@@ -665,6 +717,7 @@ def main(argv=None):
         ckpt = torch.load(last_path, map_location=device)
         if "early_stopping" not in ckpt:
             sys.exit(f"{last_path} has no resume state (written before the robustness flags)")
+        ckpt["config"].setdefault("patience_after_schedule", False)  # checkpoints written before the flag
         diff = config_differences(ckpt["config"], config)
         if diff:
             sys.exit(f"--resume refused: the stored config differs: {json.dumps(diff, default=str)}")
@@ -675,6 +728,7 @@ def main(argv=None):
         if scheduler is not None:
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
         es = ckpt["early_stopping"]
+        segments = list(ckpt.get("segments", []))
         set_rng_state(ckpt["rng_state"])
         if train_loader.generator is not None:
             train_loader.generator.set_state(ckpt["train_loader_generator"].cpu())
@@ -718,10 +772,22 @@ def main(argv=None):
         "train_subset_rmse_a", "train_subset_events", "select_metric", "best_metric",
         "epochs_since_improvement", "optimizer_steps", "valid_time_s", "train_subset_time_s", "stop",
         "empty_wet_windows_train", "empty_wet_windows_valid",
+        "valid_csi_0p3", "valid_pod_0p05", "valid_far_0p05",
     ]
 
     stop_reason = None
     epoch = start_epoch - 1
+    seg_gpu_peak = None
+    # last epoch of the lr schedule: 0 for constant, --max-epochs for warmup_cosine (T_max = --max-epochs)
+    schedule_epochs = 0 if args.lr_schedule == "constant" else args.max_epochs
+
+    def count_patience(ep):
+        return not args.patience_after_schedule or ep > schedule_epochs
+
+    def segment_info(last_epoch):
+        return {"wall_seconds": time.perf_counter() - t_script0, "gpu_peak_allocated_mb": seg_gpu_peak,
+                "commit": config["git_commit"], "first_epoch": start_epoch, "last_epoch": last_epoch,
+                "host": __import__("platform").node()}
     with open(metrics_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -837,6 +903,10 @@ def main(argv=None):
             if metric < es["best_metric"]:
                 es["best_metric"] = metric
                 es["best_epoch"] = epoch
+                es["best_scores"] = {"rmse_A": val["rmse_a"], "rmse_A_pooled": val["rmse_a_pooled"],
+                                     "csi_0.05": val["csi_0p05"], "csi_0.3": val["csi_0p3"],
+                                     "pod_0.05": val["pod_0p05"], "far_0.05": val["far_0p05"],
+                                     "valid_loss": valid_loss}
                 torch.save(
                     {
                         "epoch": epoch,
@@ -853,7 +923,7 @@ def main(argv=None):
             if metric < es["patience_ref"] * (1.0 - args.min_delta_rel):
                 es["patience_ref"] = metric
                 es["since_improvement"] = 0
-            else:
+            elif count_patience(epoch):
                 es["since_improvement"] += 1
 
             if args.patience and es["since_improvement"] >= args.patience:
@@ -866,6 +936,7 @@ def main(argv=None):
             if device.type == "cuda":
                 gpu_peak_alloc = torch.cuda.max_memory_allocated(device) / 1024**2
                 gpu_peak_reserved = torch.cuda.max_memory_reserved(device) / 1024**2
+                seg_gpu_peak = max(seg_gpu_peak or 0.0, gpu_peak_alloc)
 
             row = {
                 "epoch": epoch,
@@ -889,6 +960,9 @@ def main(argv=None):
                 "valid_rmse_a": val["rmse_a"],
                 "valid_rmse_a_pooled": val["rmse_a_pooled"],
                 "valid_csi_0p05": val["csi_0p05"],
+                "valid_csi_0p3": val["csi_0p3"],
+                "valid_pod_0p05": val["pod_0p05"],
+                "valid_far_0p05": val["far_0p05"],
                 "train_subset_loss": "" if sub is None else sub["loss"],
                 "train_subset_rmse_a": "" if sub is None else sub["rmse_a"],
                 "train_subset_events": "" if sub is None else sub["events"],
@@ -920,6 +994,7 @@ def main(argv=None):
                     "train_loader_generator": None if train_loader.generator is None
                     else train_loader.generator.get_state(),
                     "stopped": stop_reason,
+                    "segments": segments + [segment_info(epoch)],
                 },
                 last_path,
             )
@@ -964,6 +1039,10 @@ def main(argv=None):
     }
     with open(args.output_dir / "config.json", "w") as f:
         json.dump(config, f, indent=2)
+
+    if stop_reason in ("patience", "max_epochs"):
+        write_final_json(args.output_dir / "final.json", config, es, stop_reason, epoch,
+                         segments + [segment_info(epoch)], device)
 
     print()
     print("Formal Stockbridge U-RNN training complete")
